@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: nirjara-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nirjara
+      POSTGRES_PASSWORD: nirjara_dev_password
+      POSTGRES_DB: nirjara
+    ports:
+      - '5432:5432'
+    volumes:
+      - nirjara-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U nirjara -d nirjara']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  nirjara-pgdata:
