@@ -1,4 +1,4 @@
-import { Role } from '@prisma/client';
+import { Role } from '../../constants/enums.js';
 import { z } from 'zod';
 
 const email = z

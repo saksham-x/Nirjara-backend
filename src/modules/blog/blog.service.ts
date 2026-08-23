@@ -1,9 +1,17 @@
-import { BlogStatus, Role, type Prisma } from '@prisma/client';
+import { Types } from 'mongoose';
 
+import { BlogStatus, Role } from '../../constants/enums.js';
 import { AppError } from '../../utils/AppError.js';
+import { escapeRegex } from '../../utils/regex.js';
 import { buildPaginationMeta, type PaginationMeta } from '../../utils/response.js';
 import { estimateReadMinutes, uniqueSlug } from '../../utils/slug.js';
-import { blogRepository, type BlogWithAuthor } from './blog.repository.js';
+import {
+  blogRepository,
+  type BlogFilter,
+  type BlogSort,
+  type BlogUpdate,
+  type BlogWithAuthor,
+} from './blog.repository.js';
 import type { CreateBlogInput, ListBlogsQuery, UpdateBlogInput } from './blog.schema.js';
 
 export interface Caller {
@@ -11,7 +19,7 @@ export interface Caller {
   role: Role;
 }
 
-const visibilityFilter = (caller?: Caller): Prisma.BlogWhereInput => {
+const visibilityFilter = (caller?: Caller): BlogFilter => {
   if (!caller) {
     return { status: BlogStatus.PUBLISHED };
   }
@@ -21,27 +29,34 @@ const visibilityFilter = (caller?: Caller): Prisma.BlogWhereInput => {
   }
 
   return {
-    OR: [{ status: BlogStatus.PUBLISHED }, { authorId: caller.id }],
+    $or: [{ status: BlogStatus.PUBLISHED }, { author: new Types.ObjectId(caller.id) }],
   };
 };
 
-const buildSearchFilter = (search: string | undefined): Prisma.BlogWhereInput => {
+const buildSearchFilter = (search: string | undefined): BlogFilter => {
   if (!search) return {};
 
+  const pattern = { $regex: escapeRegex(search), $options: 'i' };
+
   return {
-    OR: [
-      { title: { contains: search, mode: 'insensitive' } },
-      { excerpt: { contains: search, mode: 'insensitive' } },
-      { content: { contains: search, mode: 'insensitive' } },
-    ],
+    $or: [{ title: pattern }, { excerpt: pattern }, { content: pattern }],
   };
 };
+
+const isEmpty = (filter: BlogFilter): boolean => Object.keys(filter).length === 0;
 
 const assertCanModify = (blog: BlogWithAuthor, caller: Caller): void => {
   if (caller.role === Role.ADMIN) return;
   if (blog.authorId === caller.id) return;
 
   throw AppError.forbidden('You may only modify posts you authored');
+};
+
+const assertVisible = (blog: BlogWithAuthor, caller?: Caller): void => {
+  if (blog.status === BlogStatus.PUBLISHED) return;
+
+  const canView = caller && (caller.role === Role.ADMIN || caller.id === blog.authorId);
+  if (!canView) throw AppError.notFound('Blog post not found');
 };
 
 export const blogService = {
@@ -51,22 +66,23 @@ export const blogService = {
   ): Promise<{ blogs: BlogWithAuthor[]; meta: PaginationMeta }> {
     const { page, limit, status, category, tag, search, sortBy, sortOrder } = query;
 
-    const where: Prisma.BlogWhereInput = {
-      AND: [
-        visibilityFilter(caller),
-        status ? { status } : {},
-        category ? { category: { equals: category, mode: 'insensitive' } } : {},
-        tag ? { tags: { has: tag } } : {},
-        buildSearchFilter(search),
-      ],
-    };
+    const clauses: BlogFilter[] = [
+      visibilityFilter(caller),
+      status ? { status } : {},
+      category ? { category: { $regex: `^${escapeRegex(category)}$`, $options: 'i' } } : {},
+      tag ? { tags: tag } : {},
+      buildSearchFilter(search),
+    ].filter((clause) => !isEmpty(clause));
 
-    const orderBy: Prisma.BlogOrderByWithRelationInput = { [sortBy]: sortOrder };
+    const filter: BlogFilter = clauses.length > 0 ? { $and: clauses } : {};
+
+    // _id breaks ties so pagination stays stable across pages.
+    const sort: BlogSort = { [sortBy]: sortOrder, _id: -1 };
     const skip = (page - 1) * limit;
 
     const [blogs, total] = await Promise.all([
-      blogRepository.findMany(where, orderBy, skip, limit),
-      blogRepository.count(where),
+      blogRepository.findMany(filter, sort, skip, limit),
+      blogRepository.count(filter),
     ]);
 
     return { blogs, meta: buildPaginationMeta(page, limit, total) };
@@ -79,10 +95,7 @@ export const blogService = {
       throw AppError.notFound('Blog post not found');
     }
 
-    if (blog.status !== BlogStatus.PUBLISHED) {
-      const canView = caller && (caller.role === Role.ADMIN || caller.id === blog.authorId);
-      if (!canView) throw AppError.notFound('Blog post not found');
-    }
+    assertVisible(blog, caller);
 
     return blog;
   },
@@ -94,10 +107,7 @@ export const blogService = {
       throw AppError.notFound('Blog post not found');
     }
 
-    if (blog.status !== BlogStatus.PUBLISHED) {
-      const canView = caller && (caller.role === Role.ADMIN || caller.id === blog.authorId);
-      if (!canView) throw AppError.notFound('Blog post not found');
-    }
+    assertVisible(blog, caller);
 
     void blogRepository.incrementViews(blog.id).catch(() => undefined);
 
@@ -119,8 +129,9 @@ export const blogService = {
       coverImage: input.coverImage ?? null,
       status: input.status,
       readMinutes: estimateReadMinutes(input.content),
+      viewCount: 0,
       publishedAt: input.status === BlogStatus.PUBLISHED ? new Date() : null,
-      authorId: caller.id,
+      author: new Types.ObjectId(caller.id),
     });
   },
 
@@ -133,7 +144,7 @@ export const blogService = {
 
     assertCanModify(existing, caller);
 
-    const data: Prisma.BlogUncheckedUpdateInput = {};
+    const data: BlogUpdate = {};
 
     if (input.title !== undefined) data.title = input.title;
     if (input.excerpt !== undefined) data.excerpt = input.excerpt;
@@ -160,7 +171,13 @@ export const blogService = {
       }
     }
 
-    return blogRepository.update(id, data);
+    const updated = await blogRepository.update(id, data);
+
+    if (!updated) {
+      throw AppError.notFound('Blog post not found');
+    }
+
+    return updated;
   },
 
   async remove(id: string, caller: Caller): Promise<void> {

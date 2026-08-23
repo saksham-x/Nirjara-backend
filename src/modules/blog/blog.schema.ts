@@ -1,4 +1,4 @@
-import { BlogStatus } from '@prisma/client';
+import { BlogStatus } from '../../constants/enums.js';
 import { z } from 'zod';
 
 const title = z

@@ -1,14 +1,21 @@
 import type { Server } from 'node:http';
 
 import { createApp } from './app.js';
-import { env } from './config/env.js';
+import { env, isProduction } from './config/env.js';
 import { logger } from './config/logger.js';
-import { connectDatabase, disconnectDatabase } from './config/prisma.js';
+import { connectDatabase, disconnectDatabase } from './config/database.js';
+import { syncAllIndexes } from './db/indexes.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 const start = async (): Promise<void> => {
   await connectDatabase();
+
+  // Outside production the schema is still moving, so keep indexes in step on
+  // every boot. Production builds them ahead of time with `npm run db:indexes`.
+  if (!isProduction) {
+    await syncAllIndexes();
+  }
 
   const app = createApp();
   const server: Server = app.listen(env.PORT, () => {

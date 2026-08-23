@@ -6,7 +6,8 @@ export type ErrorCode =
   | 'NOT_FOUND'
   | 'CONFLICT'
   | 'TOO_MANY_REQUESTS'
-  | 'INTERNAL_ERROR';
+  | 'INTERNAL_ERROR'
+  | 'SERVICE_UNAVAILABLE';
 
 export interface FieldIssue {
   field: string;
@@ -54,5 +55,9 @@ export class AppError extends Error {
 
   static internal(message = 'Something went wrong'): AppError {
     return new AppError(500, 'INTERNAL_ERROR', message);
+  }
+
+  static serviceUnavailable(message = 'Service temporarily unavailable'): AppError {
+    return new AppError(503, 'SERVICE_UNAVAILABLE', message);
   }
 }

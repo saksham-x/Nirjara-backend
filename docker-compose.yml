@@ -1,21 +1,20 @@
+# Optional. Only needed if you do NOT already run MongoDB natively — the
+# MongoDB Community Server service already listens on 27017, and both cannot
+# bind the same port. Start with: docker compose up -d
 services:
-  postgres:
-    image: postgres:17-alpine
-    container_name: nirjara-postgres
+  mongo:
+    image: mongo:8
+    container_name: nirjara-mongo
     restart: unless-stopped
-    environment:
-      POSTGRES_USER: nirjara
-      POSTGRES_PASSWORD: nirjara_dev_password
-      POSTGRES_DB: nirjara
     ports:
-      - '5432:5432'
+      - '27017:27017'
     volumes:
-      - nirjara-pgdata:/var/lib/postgresql/data
+      - nirjara-mongodata:/data/db
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U nirjara -d nirjara']
-      interval: 5s
+      test: ['CMD', 'mongosh', '--eval', "db.adminCommand('ping')"]
+      interval: 10s
       timeout: 5s
       retries: 10
 
 volumes:
-  nirjara-pgdata:
+  nirjara-mongodata:

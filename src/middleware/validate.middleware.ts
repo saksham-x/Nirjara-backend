@@ -55,6 +55,10 @@ export const validate =
 export const getValidatedQuery = <T extends ZodTypeAny>(req: Request, _schema: T): z.infer<T> =>
   (req as Request & { validatedQuery: z.infer<T> }).validatedQuery;
 
+export const objectIdSchema = z
+  .string()
+  .regex(/^[0-9a-fA-F]{24}$/, 'Must be a valid MongoDB ObjectId');
+
 export const idParamSchema = z.object({
-  id: z.string().uuid('Must be a valid UUID'),
+  id: objectIdSchema,
 });

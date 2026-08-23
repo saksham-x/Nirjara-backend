@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 import { SignJWT, jwtVerify } from 'jose';
-import type { Role } from '@prisma/client';
+import type { Role } from '../constants/enums.js';
 
 import { env } from '../config/env.js';
 import { AppError } from './AppError.js';

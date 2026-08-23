@@ -1,5 +1,5 @@
-import { Prisma } from '@prisma/client';
 import type { ErrorRequestHandler, RequestHandler } from 'express';
+import mongoose from 'mongoose';
 import { ZodError } from 'zod';
 
 import { isProduction } from '../config/env.js';
@@ -10,23 +10,31 @@ export const notFoundHandler: RequestHandler = (req, _res, next) => {
   next(AppError.notFound(`Route ${req.method} ${req.originalUrl} does not exist`));
 };
 
-const translatePrismaError = (error: Prisma.PrismaClientKnownRequestError): AppError => {
-  switch (error.code) {
-    case 'P2002': {
-      const target = error.meta?.['target'];
-      const field = Array.isArray(target) ? target.join(', ') : 'field';
-      return AppError.conflict(`A record with this ${field} already exists`);
-    }
-    case 'P2025':
-      return AppError.notFound('The requested record does not exist');
-    case 'P2003':
-      return AppError.badRequest('Related record does not exist');
-    case 'P2014':
-      return AppError.badRequest('This change would break a required relation');
-    default:
-      return AppError.internal();
-  }
+/** MongoDB duplicate-key errors carry code 11000 and name the offending index. */
+interface MongoServerLikeError extends Error {
+  code?: number;
+  keyPattern?: Record<string, unknown>;
+  keyValue?: Record<string, unknown>;
+}
+
+const isDuplicateKeyError = (error: unknown): error is MongoServerLikeError =>
+  error instanceof Error && (error as MongoServerLikeError).code === 11000;
+
+const translateDuplicateKey = (error: MongoServerLikeError): AppError => {
+  const fields = Object.keys(error.keyPattern ?? error.keyValue ?? {});
+  const field = fields.length > 0 ? fields.join(', ') : 'field';
+
+  return AppError.conflict(`A record with this ${field} already exists`);
 };
+
+const translateMongooseValidation = (error: mongoose.Error.ValidationError): AppError =>
+  AppError.validation(
+    'The request did not pass validation',
+    Object.values(error.errors).map((issue) => ({
+      field: issue.path,
+      message: issue.message,
+    })),
+  );
 
 const normalise = (error: unknown): AppError => {
   if (error instanceof AppError) return error;
@@ -41,12 +49,26 @@ const normalise = (error: unknown): AppError => {
     );
   }
 
-  if (error instanceof Prisma.PrismaClientKnownRequestError) {
-    return translatePrismaError(error);
+  if (isDuplicateKeyError(error)) {
+    return translateDuplicateKey(error);
   }
 
-  if (error instanceof Prisma.PrismaClientValidationError) {
-    return AppError.badRequest('Malformed database query');
+  if (error instanceof mongoose.Error.ValidationError) {
+    return translateMongooseValidation(error);
+  }
+
+  // A malformed ObjectId reaching a query means the resource cannot exist.
+  if (error instanceof mongoose.Error.CastError) {
+    return AppError.notFound('The requested record does not exist');
+  }
+
+  if (error instanceof mongoose.Error.DocumentNotFoundError) {
+    return AppError.notFound('The requested record does not exist');
+  }
+
+  // Raised when the driver cannot reach the server within its selection window.
+  if (error instanceof mongoose.Error.MongooseServerSelectionError) {
+    return AppError.serviceUnavailable('The database is currently unreachable');
   }
 
   if (error instanceof SyntaxError && 'body' in error) {

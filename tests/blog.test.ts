@@ -1,11 +1,14 @@
-import { BlogStatus, PrismaClient, Role } from '@prisma/client';
+import mongoose from 'mongoose';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { createApp } from '../src/app.js';
+import { connectDatabase, disconnectDatabase } from '../src/config/database.js';
+import { BlogStatus, Role } from '../src/constants/enums.js';
+import { syncAllIndexes } from '../src/db/indexes.js';
+import { BlogModel, RefreshTokenModel, UserModel } from '../src/models/index.js';
 import { hashPassword } from '../src/utils/password.js';
 
-const prisma = new PrismaClient();
 const app = createApp();
 
 const ADMIN = { email: 'test-admin@nirjara.test', password: 'TestPassword123' };
@@ -21,39 +24,45 @@ const login = async (credentials: { email: string; password: string }): Promise<
 };
 
 const cleanup = async (): Promise<void> => {
-  await prisma.blog.deleteMany({ where: { author: { email: { endsWith: '@nirjara.test' } } } });
-  await prisma.user.deleteMany({ where: { email: { endsWith: '@nirjara.test' } } });
+  const users = await UserModel.find({ email: { $regex: '@nirjara\\.test$' } })
+    .select({ _id: 1 })
+    .lean()
+    .exec();
+
+  const userIds = users.map((user) => user._id);
+
+  await BlogModel.deleteMany({ author: { $in: userIds } }).exec();
+  await RefreshTokenModel.deleteMany({ user: { $in: userIds } }).exec();
+  await UserModel.deleteMany({ _id: { $in: userIds } }).exec();
 };
 
 beforeAll(async () => {
+  await connectDatabase();
+  await syncAllIndexes();
   await cleanup();
 
-  await prisma.user.create({
-    data: {
-      email: ADMIN.email,
-      name: 'Test Admin',
-      passwordHash: await hashPassword(ADMIN.password),
-      role: Role.ADMIN,
-    },
+  await UserModel.create({
+    email: ADMIN.email,
+    name: 'Test Admin',
+    passwordHash: await hashPassword(ADMIN.password),
+    role: Role.ADMIN,
   });
 
-  const editor = await prisma.user.create({
-    data: {
-      email: EDITOR.email,
-      name: 'Test Editor',
-      passwordHash: await hashPassword(EDITOR.password),
-      role: Role.EDITOR,
-    },
+  const editor = await UserModel.create({
+    email: EDITOR.email,
+    name: 'Test Editor',
+    passwordHash: await hashPassword(EDITOR.password),
+    role: Role.EDITOR,
   });
 
-  editorId = editor.id;
+  editorId = editor._id.toString();
   adminToken = await login(ADMIN);
   editorToken = await login(EDITOR);
 });
 
 afterAll(async () => {
   await cleanup();
-  await prisma.$disconnect();
+  await disconnectDatabase();
 });
 
 const validPost = {
@@ -184,7 +193,7 @@ describe('PATCH and DELETE /api/v1/blogs/:id', () => {
 
   it('returns 404 for a well-formed but unknown id', async () => {
     await request(app)
-      .patch('/api/v1/blogs/00000000-0000-4000-8000-000000000000')
+      .patch('/api/v1/blogs/' + new mongoose.Types.ObjectId().toString())
       .set('Authorization', bearer(adminToken))
       .send({ title: 'Does Not Matter' })
       .expect(404);
@@ -192,7 +201,7 @@ describe('PATCH and DELETE /api/v1/blogs/:id', () => {
 
   it('rejects a malformed id before touching the database', async () => {
     await request(app)
-      .delete('/api/v1/blogs/not-a-uuid')
+      .delete('/api/v1/blogs/not-an-object-id')
       .set('Authorization', bearer(adminToken))
       .expect(422);
   });

@@ -1,7 +1,8 @@
-import type { Role } from '@prisma/client';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import { Types } from 'mongoose';
 
-import { prisma } from '../config/prisma.js';
+import type { Role } from '../constants/enums.js';
+import { UserModel } from '../models/index.js';
 import { AppError } from '../utils/AppError.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { verifyAccessToken } from '../utils/tokens.js';
@@ -15,6 +16,26 @@ const extractBearerToken = (header: string | undefined): string | null => {
   return token;
 };
 
+interface ActiveUser {
+  id: string;
+  email: string;
+  role: Role;
+}
+
+/** Re-reads the user on every request so a deactivation takes effect at once. */
+const loadActiveUser = async (userId: string): Promise<ActiveUser | null> => {
+  if (!Types.ObjectId.isValid(userId)) return null;
+
+  const user = await UserModel.findById(userId)
+    .select({ email: 1, role: 1, isActive: 1 })
+    .lean()
+    .exec();
+
+  if (!user || !user.isActive) return null;
+
+  return { id: user._id.toString(), email: user.email, role: user.role };
+};
+
 export const authenticate: RequestHandler = asyncHandler(async (req, _res, next) => {
   const token = extractBearerToken(req.headers.authorization);
 
@@ -23,17 +44,13 @@ export const authenticate: RequestHandler = asyncHandler(async (req, _res, next)
   }
 
   const payload = await verifyAccessToken(token);
+  const user = await loadActiveUser(payload.sub);
 
-  const user = await prisma.user.findUnique({
-    where: { id: payload.sub },
-    select: { id: true, email: true, role: true, isActive: true },
-  });
-
-  if (!user || !user.isActive) {
+  if (!user) {
     throw AppError.unauthorized('Account is no longer active');
   }
 
-  req.user = { id: user.id, email: user.email, role: user.role };
+  req.user = user;
   next();
 });
 
@@ -66,13 +83,10 @@ export const optionalAuthenticate: RequestHandler = asyncHandler(async (req, _re
 
   try {
     const payload = await verifyAccessToken(token);
-    const user = await prisma.user.findUnique({
-      where: { id: payload.sub },
-      select: { id: true, email: true, role: true, isActive: true },
-    });
+    const user = await loadActiveUser(payload.sub);
 
-    if (user?.isActive) {
-      req.user = { id: user.id, email: user.email, role: user.role };
+    if (user) {
+      req.user = user;
     }
   } catch {
     void 0;

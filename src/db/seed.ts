@@ -1,9 +1,9 @@
-import { BlogStatus, PrismaClient, Role } from '@prisma/client';
-
-import { hashPassword } from '../src/utils/password.js';
-import { estimateReadMinutes, slugify } from '../src/utils/slug.js';
-
-const prisma = new PrismaClient();
+import { BlogStatus, Role } from '../constants/enums.js';
+import { connectDatabase, disconnectDatabase } from '../config/database.js';
+import { BlogModel, UserModel } from '../models/index.js';
+import { syncAllIndexes } from './indexes.js';
+import { hashPassword } from '../utils/password.js';
+import { estimateReadMinutes, slugify } from '../utils/slug.js';
 
 const ADMIN_EMAIL = process.env['SEED_ADMIN_EMAIL'] ?? 'admin@nirjarabeauty.com';
 const ADMIN_PASSWORD = process.env['SEED_ADMIN_PASSWORD'];
@@ -52,42 +52,60 @@ const main = async (): Promise<void> => {
     throw new Error('SEED_ADMIN_PASSWORD must be at least 12 characters');
   }
 
-  const admin = await prisma.user.upsert({
-    where: { email: ADMIN_EMAIL },
-    update: {},
-    create: {
-      email: ADMIN_EMAIL,
-      name: 'Nirjara Admin',
-      passwordHash: await hashPassword(ADMIN_PASSWORD),
-      role: Role.ADMIN,
+  await connectDatabase();
+
+  // Indexes are what enforce slug/email uniqueness, so build them before writing.
+  await syncAllIndexes();
+
+  const admin = await UserModel.findOneAndUpdate(
+    { email: ADMIN_EMAIL },
+    {
+      $setOnInsert: {
+        email: ADMIN_EMAIL,
+        name: 'Nirjara Admin',
+        passwordHash: await hashPassword(ADMIN_PASSWORD),
+        role: Role.ADMIN,
+        isActive: true,
+      },
     },
-  });
+    { upsert: true, new: true },
+  )
+    .lean()
+    .exec();
+
+  if (!admin) throw new Error('Failed to create the admin user');
 
   console.log(`Admin ready: ${admin.email}`);
 
   for (const post of samplePosts) {
     const slug = slugify(post.title);
 
-    await prisma.blog.upsert({
-      where: { slug },
-      update: {},
-      create: {
-        ...post,
-        slug,
-        readMinutes: estimateReadMinutes(post.content),
-        publishedAt: post.status === BlogStatus.PUBLISHED ? new Date() : null,
-        authorId: admin.id,
+    await BlogModel.findOneAndUpdate(
+      { slug },
+      {
+        $setOnInsert: {
+          ...post,
+          slug,
+          coverImage: null,
+          readMinutes: estimateReadMinutes(post.content),
+          viewCount: 0,
+          publishedAt: post.status === BlogStatus.PUBLISHED ? new Date() : null,
+          author: admin._id,
+        },
       },
-    });
+      { upsert: true, new: true },
+    )
+      .lean()
+      .exec();
 
     console.log(`Blog ready: ${slug}`);
   }
 };
 
 main()
-  .then(() => prisma.$disconnect())
+  .then(() => disconnectDatabase())
   .catch(async (error: unknown) => {
     console.error(error);
-    await prisma.$disconnect();
+    await disconnectDatabase().catch(() => undefined);
     process.exit(1);
   });

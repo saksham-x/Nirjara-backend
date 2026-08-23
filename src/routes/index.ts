@@ -1,6 +1,6 @@
 import { Router } from 'express';
 
-import { prisma } from '../config/prisma.js';
+import { pingDatabase } from '../config/database.js';
 import { authRouter } from '../modules/auth/auth.routes.js';
 import { blogRouter } from '../modules/blog/blog.routes.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
@@ -10,18 +10,20 @@ export const apiRouter = Router();
 apiRouter.get(
   '/health',
   asyncHandler(async (_req, res) => {
-    try {
-      await prisma.$queryRaw`SELECT 1`;
-      res.json({
-        success: true,
-        data: { status: 'ok', database: 'up', uptime: process.uptime() },
-      });
-    } catch {
+    const databaseUp = await pingDatabase();
+
+    if (!databaseUp) {
       res.status(503).json({
         success: false,
         error: { code: 'SERVICE_UNAVAILABLE', message: 'Database is unreachable' },
       });
+      return;
     }
+
+    res.json({
+      success: true,
+      data: { status: 'ok', database: 'up', uptime: process.uptime() },
+    });
   }),
 );
 

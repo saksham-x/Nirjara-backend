@@ -22,6 +22,11 @@ export default [
       ...tseslint.configs.recommended.rules,
 
       'no-undef': 'off',
+      // The const-object + type alias enum pattern is intentional declaration merging.
+      'no-redeclare': 'off',
+      // A value and a type may share a name in TypeScript; tsc itself rejects
+      // genuine redeclarations, so the lint rule only produces false positives.
+      '@typescript-eslint/no-redeclare': 'off',
 
       '@typescript-eslint/no-unused-vars': [
         'error',
@@ -35,7 +40,7 @@ export default [
     },
   },
   {
-    files: ['prisma/seed.ts', 'tests/**/*.ts'],
+    files: ['src/db/**/*.ts', 'tests/**/*.ts'],
     rules: { 'no-console': 'off' },
   },
 ];
