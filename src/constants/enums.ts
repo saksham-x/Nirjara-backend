@@ -1,8 +1,4 @@
-/**
- * Domain enums. These previously came from the generated Prisma client; with
- * Mongoose they are plain constant objects so that both the runtime values and
- * the union types stay available to schemas, validators and application code.
- */
+
 
 export const Role = {
   ADMIN: 'ADMIN',
