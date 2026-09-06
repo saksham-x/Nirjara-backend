@@ -150,9 +150,16 @@ src/
 │   ├── lifecycle.ts       "Am I draining?" flag
 │   ├── logger.ts          pino, redaction, request-id mixin
 │   ├── process-handlers.ts uncaughtException / unhandledRejection
-│   ├── request-context.ts AsyncLocalStorage request context
+│   ├── request-context.ts AsyncLocalStorage request context (id, actor, branch)
 │   ├── response.ts        The response envelope and its helpers
-│   └── validation-error.ts Zod issues -> the field-error wire shape
+│   ├── validation-error.ts Zod issues -> the field-error wire shape
+│   ├── BaseRepository.ts  Generic CRUD, pagination, transactions
+│   ├── branchScope.ts     Branch isolation — the security boundary
+│   ├── queryBuilder.ts    Whitelisted filter/sort/search from query strings
+│   ├── query-flags.ts     The per-query opt-outs both plugins read
+│   └── plugins/
+│       ├── auditLog.ts    Who changed what, and the AuditLog collection
+│       └── softDelete.ts  deletedAt/deletedBy and the filters that hide them
 ├── middleware/            Cross-cutting Express middleware
 │   ├── index.ts           Public barrel
 │   ├── rate-limit.ts      The two configurable tiers
@@ -494,6 +501,69 @@ Error:
 Branch on `error.code`, never on `error.message` — messages are for humans and
 their wording will change. In development only, `error.stack` is added.
 
+### The data layer
+
+Every business collection gets three plugins, applied in this order:
+
+```ts
+import { branchScopePlugin, softDeletePlugin, auditLogPlugin } from '@/core/index.js';
+
+branchScopePlugin(customerSchema); // adds branchId, enforces isolation
+softDeletePlugin(customerSchema); // adds deletedAt/deletedBy, hides deleted rows
+auditLogPlugin(customerSchema); // records who changed what
+
+customerSchema.index({ branchId: 1, phone: 1 }); // branchId leads every index
+```
+
+The order matters: hooks run in registration order, so the audit plugin's
+before-image read sees a filter the other two have already narrowed.
+
+**Branch isolation is the security boundary of this system.** A branch user's
+queries are filtered to their own branch by mongoose middleware, so the safe
+behaviour is what you get for writing no code at all. Head office is unfiltered.
+A request that reached the data layer with no authenticated user is **refused**,
+not served unfiltered — that distinction is what stops a middleware-ordering
+mistake becoming a total loss of isolation.
+
+There are exactly four ways out, all deliberately verbose so that auditing them
+is a grep:
+
+| Escape hatch                 | For                                           |
+| ---------------------------- | --------------------------------------------- |
+| `crossBranch(query)`         | one query, across every branch                |
+| `crossBranchAggregate(agg)`  | one aggregation, across every branch          |
+| `runAcrossBranches(fn)`      | a block of work — a consolidated report       |
+| `runWithBranchScope(id, fn)` | a block pinned to one branch — a public route |
+
+`runAcrossBranches` and `runWithBranchScope` are async and **await their
+callback inside the scope**, so returning an un-executed mongoose query from
+them still works. A query does nothing until `exec()`, and without that await
+the scope would be gone by the time the filter was applied.
+
+Neither plugin can reach `Model.bulkWrite()`, `$lookup` sub-pipelines or raw
+`Model.collection.*` access — mongoose runs no middleware for any of them. Use
+`branchFilter()` to build the condition by hand in those three places, and
+prefer not being in them.
+
+### Repositories and query strings
+
+`BaseRepository<T>` wraps a model with `findById`, `findOne`, `findMany`,
+`create`, `updateById`, `deleteById` (soft), `restoreById`, `count`, `exists`
+and `paginate`. Every write method takes an optional `session`, so B6 can wrap a
+bill, its lines, a stock movement and a loyalty adjustment in one transaction
+via `withTransaction()`. `paginate` returns `{ data, meta }` where `meta` is
+exactly what `sendPaginated` emits.
+
+`queryBuilder.ts` turns a query string into a filter without ever letting a
+client choose a key, an operator or a sort field. Declare a `QuerySpec` next to
+the model, derive the route's Zod schema from it with `listQuerySchema()`, and
+hand the validated query to `buildListQuery()`. The spec is enforced twice —
+Zod drops undeclared keys at the edge, the builder whitelists again on the way
+into the query — so a service calling the builder with no route in front of it
+is still protected.
+
+---
+
 ### Logging
 
 ```ts
@@ -549,8 +619,8 @@ nested objects at all — `?email[$ne]=` arrives as the flat string key
 `"email[$ne]"`, never as `{ email: { $ne: '' } }`. Verified against express
 5.2.1, not assumed; there is a test for it.
 
-> **`sanitizeFilter` has a real cost, and the repository layer in B0.3 must know
-> about it.** Legitimate operators get wrapped too:
+> **`sanitizeFilter` has a real cost, and the data layer knows about it.**
+> Legitimate operators get wrapped too:
 > `Model.find({ visits: { $gt: 5 } })` becomes `{ visits: { $eq: { $gt: 5 } } }`
 > and silently matches nothing. Operators we author must be marked:
 >
@@ -560,6 +630,9 @@ nested objects at all — `?email[$ne]=` arrives as the flat string key
 >
 > This is the right way round: forgetting `trusted()` gives an empty result set
 > in development, whereas the opposite default gives a data breach in production.
+> Every operator `queryBuilder.ts` and the plugins author is marked, and the
+> soft-delete "only deleted" filter has a test whose whole point is that it
+> would come back empty if the marker were dropped.
 
 ---
 
@@ -620,8 +693,17 @@ npm run test:watch   # watch mode
 - `tests/unit/` — pure functions. Money and date arithmetic, including rounding
   edges, `allocate` summing exactly to its total, and the Kathmandu day
   boundary.
-- `tests/integration/` — the real Express app through supertest, with no
-  database. `createApp()` performs no I/O, so these run anywhere, CI included.
+- `tests/integration/` — two kinds. The app tests go through the real Express
+  stack via supertest and touch no database, because `createApp()` performs no
+  I/O. The data-layer tests run against `mongodb-memory-server`, which downloads
+  a real `mongod` on first use and starts a throwaway single-node **replica
+  set** on a random port — a replica set rather than a standalone because
+  transactions do not exist without one, and `BaseRepository` promises them.
+  Nothing in the suite touches Atlas.
+- `tests/helpers/` — the in-memory database harness and the two throwaway
+  models (`Widget`, `Ledger`) the plugins are tested against. They live here
+  rather than in `src/` so that testing a plugin does not require inventing a
+  domain model before B1 has designed one.
 
 The integration tests also assert the Express 5 behaviours this milestone is
 built on — that `req.query` throws on assignment, that deleting from it is
@@ -659,5 +741,8 @@ If that takes longer than 10 seconds it logs and exits 1 rather than hanging.
 
 ## Not in this milestone
 
-Authentication and authorization, tenant scoping by branch, the repository
-layer, Mongoose plugins and domain models. These are B0.3, B1 and later.
+Domain models, authentication and authorization. `branchScope` is built and
+enforced, but nothing populates the request actor yet — that is B1's auth
+middleware, which must call `setRequestActor()` and must wrap its own user
+lookup in `runAcrossBranches()`, since it cannot know the caller's branch until
+it has found them.
