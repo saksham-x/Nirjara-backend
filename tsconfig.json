@@ -1,34 +1,58 @@
 {
   "compilerOptions": {
+    /* Node 22 LTS supports all of ES2023 natively, so no downlevelling is needed. */
     "target": "ES2023",
     "lib": ["ES2023"],
+
+    /* True ESM. NodeNext makes tsc enforce Node's real ESM rules at compile time
+       (explicit file extensions, correct interop) instead of letting us write
+       imports that only work under a bundler. */
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "rootDir": ".",
-    "outDir": "dist",
-    "types": ["node"],
 
-    "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "noImplicitOverride": true,
-    "noFallthroughCasesInSwitch": true,
-    "noUnusedLocals": true,
-    "noUnusedParameters": true,
-    "exactOptionalPropertyTypes": false,
-    "verbatimModuleSyntax": false,
+    /* rootDir/outDir live in tsconfig.build.json, not here. This config has to
+       cover tests and vitest.config.ts, which sit outside src/ and must never
+       be emitted; the build config narrows the include back to src/ and turns
+       emit on. Editors, ESLint's projectService and `npm run typecheck` all use
+       this one, so a test file gets exactly the same strictness as the code it
+       tests. */
+    "noEmit": true,
 
-    "esModuleInterop": true,
-    "allowSyntheticDefaultImports": true,
-    "forceConsistentCasingInFileNames": true,
-    "resolveJsonModule": true,
-    "skipLibCheck": true,
-    "sourceMap": true,
-    "declaration": false,
-
+    /* @/* -> src/*. tsx resolves this in dev; tsc-alias rewrites it to relative
+       paths at build time, because tsc alone does NOT rewrite import specifiers.
+       No baseUrl: it is deprecated in TypeScript 6, and "paths" without it
+       resolves relative to this file, which is what we want anyway. */
     "paths": {
       "@/*": ["./src/*"]
-    }
+    },
+
+    /* Strictness. Everything below "strict" is opt-in and deliberately enabled:
+       this codebase will grow into billing and appointment logic where an
+       undefined slipping through is a real bug, not a nuisance. */
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitReturns": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "allowUnreachableCode": false,
+
+    /* Each file must be transpilable in isolation, and type-only imports must be
+       written as `import type`. Keeps us compatible with tsx/esbuild-style tools. */
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+
+    "sourceMap": true,
+    "declaration": false,
+    "types": ["node"]
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts"],
+  "include": ["src/**/*.ts", "tests/**/*.ts", "vitest.config.ts"],
   "exclude": ["node_modules", "dist"]
 }

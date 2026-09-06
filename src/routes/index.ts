@@ -1,31 +1,23 @@
 import { Router } from 'express';
 
-import { pingDatabase } from '../config/database.js';
-import { authRouter } from '../modules/auth/auth.routes.js';
-import { blogRouter } from '../modules/blog/blog.routes.js';
-import { asyncHandler } from '../utils/asyncHandler.js';
+import { adminRouter } from '@/routes/admin.routes.js';
+import { publicRouter } from '@/routes/public.routes.js';
 
+/** Mount point for the whole API. Health endpoints deliberately sit outside it. */
+export const API_PREFIX = '/api';
+
+/**
+ * The API router, split into two namespaces with separate middleware stacks.
+ *
+ * Health endpoints are **not** mounted here. `/health` and `/health/ready` are
+ * polled every few seconds by orchestrators and load balancers, and putting
+ * them behind this router would mean a probe spending rate-limit budget and,
+ * from B1, needing a credential — which is exactly how a deploy ends up in a
+ * restart loop that has nothing to do with the application being unhealthy.
+ */
 export const apiRouter = Router();
 
-apiRouter.get(
-  '/health',
-  asyncHandler(async (_req, res) => {
-    const databaseUp = await pingDatabase();
+apiRouter.use('/admin', adminRouter);
+apiRouter.use('/public', publicRouter);
 
-    if (!databaseUp) {
-      res.status(503).json({
-        success: false,
-        error: { code: 'SERVICE_UNAVAILABLE', message: 'Database is unreachable' },
-      });
-      return;
-    }
-
-    res.json({
-      success: true,
-      data: { status: 'ok', database: 'up', uptime: process.uptime() },
-    });
-  }),
-);
-
-apiRouter.use('/auth', authRouter);
-apiRouter.use('/blogs', blogRouter);
+export { adminRouter, publicRouter };

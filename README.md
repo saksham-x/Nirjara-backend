@@ -1,492 +1,663 @@
-# Nirjara Backend — TypeScript
+# nirjara-api
 
-A security-first REST API for the Nirjara Beauty platform.
-**TypeScript · Express 5 · Mongoose · MongoDB · Zod · Argon2id**
+Backend API for a multi-branch salon and academy business in Kathmandu.
 
-This is a rebuild of the original JavaScript backend, structured so that
-security is a property of the architecture rather than something remembered per
-route.
-
----
-
-## Tech stack
-
-| Layer | Choice | Version | Why |
-|---|---|---|---|
-| Language | TypeScript | 5.9 | `strict`, `noUncheckedIndexedAccess`, ESM (`NodeNext`) |
-| Runtime | Node.js | ≥ 20.12 | Uses the built-in `process.loadEnvFile`, so no `dotenv` |
-| Framework | Express | 5.2 | Async errors propagate to the error handler natively |
-| Database | MongoDB | 8.x | Standalone is fine — no replica set needed |
-| ODM | Mongoose | 8.24 | Schema-level casting is what blocks operator injection |
-| Validation | Zod | 3.25 | One schema validates the request and types the handler |
-| Passwords | Argon2id | 0.41 | OWASP parameters (19 MiB, t=2, p=1) |
-| Tokens | jose | 5.10 | HS256 JWTs with issuer/audience claims |
-| Logging | Pino + pino-http | 9.14 | Structured JSON, credential redaction |
-| Tests | Vitest + Supertest | 3.2 / 7.2 | Real HTTP against a real database |
+**Status: B0.2 — middleware, utilities and test setup.** There are still no
+domain models, no authentication and no feature modules. What exists is the
+foundation those will be built on: configuration, database connectivity,
+logging, error handling, a response contract, a security and validation
+middleware stack, the two API namespaces, money and date utilities, a seed
+scaffold, and a test suite.
 
 ---
 
-## Packages
+## Stack
 
-### Runtime dependencies
-
-| Package | Version | Role |
-|---|---|---|
-| `express` | 5.2.1 | HTTP framework |
-| `mongoose` | 8.24.4 | MongoDB ODM — schemas, casting, indexes |
-| `zod` | 3.25.76 | Request and environment validation |
-| `argon2` | 0.41.1 | Password hashing |
-| `jose` | 5.10.0 | JWT signing and verification |
-| `helmet` | 8.3.0 | Security headers + CSP |
-| `cors` | 2.8.6 | Origin allowlist |
-| `express-rate-limit` | 7.5.1 | Global / auth / write throttling |
-| `cookie-parser` | 1.4.7 | Reads the httpOnly refresh cookie |
-| `compression` | 1.8.1 | gzip responses |
-| `pino` | 9.14.0 | Structured logger |
-| `pino-http` | 10.5.0 | Per-request logging with request ids |
-
-### Development dependencies
-
-| Package | Version | Role |
-|---|---|---|
-| `typescript` | 5.9.3 | Compiler |
-| `tsx` | 4.23.12 | Runs TypeScript directly — dev watch, seed, scripts |
-| `vitest` | 3.2.7 | Test runner |
-| `supertest` | 7.2.2 | HTTP assertions against the Express app |
-| `eslint` + `@typescript-eslint/*` | 9.39 / 8.67 | Type-aware linting |
-| `prettier` | 3.9.6 | Formatting |
-| `pino-pretty` | 13.1.3 | Readable dev logs |
-| `@types/*` | — | Type definitions for node, express, cors, and friends |
-
-Deliberately absent: `dotenv` (Node loads `.env` itself), and any MongoDB
-sanitiser package — Mongoose's schema casting already rejects an object where a
-string is declared.
+| Concern     | Choice                                     |
+| ----------- | ------------------------------------------ |
+| Runtime     | Node.js 22 LTS (ESM)                       |
+| Framework   | Express 5                                  |
+| Language    | TypeScript, `strict` plus extra strictness |
+| Database    | MongoDB via Mongoose 8                     |
+| Validation  | Zod                                        |
+| Logging     | pino                                       |
+| Security    | helmet, cors, express-rate-limit           |
+| Dates       | date-fns + date-fns-tz (never moment)      |
+| Tests       | vitest + supertest                         |
+| Lint/format | ESLint (type-aware) + Prettier             |
 
 ---
 
-## Quick start
+## Prerequisites
+
+- **Node.js 22 LTS or newer.** Check with `node --version`.
+- **A local MongoDB running as a single-node replica set.**
+
+### Why a replica set, not a standalone server
+
+Transactions and change streams only work against a replica set. Billing will
+need to write an invoice and its line items atomically, so development must run
+on the same kind of deployment as production. A standalone `mongod` would let
+that code pass locally and fail after deploy.
+
+Point an existing `mongod` at a replica set by adding `replSet=rs0` to its
+config (or `--replSet rs0` on the command line), restarting it, and initiating
+the set once:
 
 ```bash
-# 1. Install
+mongosh --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})'
+```
+
+Or with Docker:
+
+```bash
+docker run -d --name nirjara-mongo -p 27017:27017 mongo:8 --replSet rs0
+docker exec nirjara-mongo mongosh --eval \
+  'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})'
+```
+
+---
+
+## Setup
+
+```bash
 npm install
-
-# 2. Configure
-cp .env.example .env
-#    then edit .env — at minimum, set MONGODB_URI and two distinct JWT secrets.
-#    Generate secrets with:  openssl rand -base64 48
-
-# 3. Make sure MongoDB is running
-#    A local MongoDB Community Server on 27017 is enough — the same one
-#    MongoDB Compass connects to. No replica set required.
-#    No MongoDB installed? Use the container instead:  docker compose up -d
-
-# 4. Create the first admin + sample posts (collections and indexes are
-#    created automatically on first write)
-SEED_ADMIN_PASSWORD="ChangeThisPassword1" npm run db:seed
-
-# 5. Run
-npm run dev
+cp .env.example .env    # Windows: copy .env.example .env
 ```
 
-The API is then at `http://localhost:5000`, health at `/api/v1/health`.
+Edit `.env` if your setup differs from the defaults. Every variable is
+validated at startup — see [Configuration](#configuration).
 
-### Connecting to MongoDB
+---
+
+## Running
 
 ```bash
-# Local MongoDB Community Server (the default)
-MONGODB_URI="mongodb://127.0.0.1:27017/nirjara"
-
-# MongoDB Atlas
-MONGODB_URI="mongodb+srv://user:password@cluster.mongodb.net/nirjara"
+npm run dev     # tsx watch, pretty logs, restarts on change
+npm run build   # type-check and compile to dist/
+npm start       # run the compiled build (production mode)
 ```
 
-The `nirjara` database and its collections are created on the first write, so
-there is nothing to create by hand. Browse them in MongoDB Compass by
-connecting to the same URI.
+Other scripts:
+
+```bash
+npm test             # vitest, single run
+npm run test:watch   # vitest, watch mode
+npm run seed         # run the seeders (idempotent, safe to repeat)
+npm run typecheck    # tsc --noEmit over src/ and tests/
+npm run lint         # ESLint (type-aware)
+npm run lint:fix     # ESLint with autofix
+npm run format       # Prettier, writes in place
+npm run format:check # Prettier, verify only (use in CI)
+```
+
+### Verify it is up
+
+```bash
+curl -i http://127.0.0.1:4000/health         # liveness  -> 200
+curl -i http://127.0.0.1:4000/health/ready   # readiness -> 200, or 503 if Mongo is down
+curl -i http://127.0.0.1:4000/api/admin/x    # -> 404 with the standard envelope
+```
+
+### The two tsconfigs
+
+`tsconfig.json` is the one editors, ESLint and `npm run typecheck` use. It
+covers `src/`, `tests/` and `vitest.config.ts`, and emits nothing.
+`tsconfig.build.json` extends it, narrows the include back to `src/`, and turns
+emit on — that is the only one `npm run build` uses. Tests therefore get exactly
+the same strictness as the code they test, without ever landing in `dist/`.
 
 ---
 
-## Scripts
+## Configuration
 
-| Command | What it does |
-|---|---|
-| `npm run dev` | Watch mode via tsx |
-| `npm run build` | Compile to `dist/` |
-| `npm start` | Run the compiled build |
-| `npm run typecheck` | `tsc --noEmit` |
-| `npm run lint` / `lint:fix` | ESLint |
-| `npm run format` | Prettier |
-| `npm test` | Vitest integration suite |
-| `npm run db:seed` | Seed admin + sample content |
-| `npm run db:indexes` | Build every declared index (run on deploy) |
+All configuration comes from environment variables, parsed and validated once
+by a Zod schema in [`src/config/index.ts`](src/config/index.ts). If anything is
+missing or invalid the process prints **every** problem at once and exits
+non-zero. It never starts half-configured.
 
----
+| Variable                | Required | Default       | Notes                                                 |
+| ----------------------- | -------- | ------------- | ----------------------------------------------------- |
+| `NODE_ENV`              | no       | `development` | `development` \| `test` \| `production`               |
+| `PORT`                  | no       | `4000`        | 1–65535                                               |
+| `MONGODB_URI`           | **yes**  | —             | Must start with `mongodb://` or `mongodb+srv://`      |
+| `LOG_LEVEL`             | no       | `info`        | `fatal`…`trace`, or `silent`                          |
+| `CORS_ORIGINS`          | no       | _(empty)_     | Comma-separated origins; `*` allows any; empty denies |
+| `RATE_LIMIT_WINDOW_MS`  | no       | `900000`      | Rolling window, shared by both tiers (15 minutes)     |
+| `RATE_LIMIT_MAX`        | no       | `300`         | Requests per window on `/api/admin`                   |
+| `RATE_LIMIT_STRICT_MAX` | no       | `10`          | Requests per window on `/api/public`                  |
 
-## Folder structure
-
-```
-backend/
-├── src/
-│   ├── server.ts                        # Entry: connect, sync indexes, listen, graceful shutdown
-│   ├── app.ts                           # Express assembly — middleware order lives here
-│   │
-│   ├── config/
-│   │   ├── env.ts                       # Zod-validated environment, exits on invalid config
-│   │   ├── database.ts                  # Mongoose connection, health ping, disconnect
-│   │   └── logger.ts                    # Pino, with credential redaction
-│   │
-│   ├── constants/
-│   │   └── enums.ts                     # Role, BlogStatus — values and types in one place
-│   │
-│   ├── models/                          # Mongoose schemas (the only place fields are declared)
-│   │   ├── user.model.ts                # email, passwordHash (select:false), name, role, isActive
-│   │   ├── refreshToken.model.ts        # tokenHash, user ref, expiresAt (TTL), revokedAt
-│   │   ├── blog.model.ts                # title, slug, content, tags, status, author ref …
-│   │   └── index.ts                     # Barrel — import models from here
-│   │
-│   ├── db/
-│   │   ├── indexes.ts                   # syncAllIndexes() — shared by server, seed and script
-│   │   ├── seed.ts                      # First admin + sample posts
-│   │   └── syncIndexes.ts               # Standalone index build for deploys
-│   │
-│   ├── middleware/
-│   │   ├── auth.middleware.ts           # authenticate / authorize / optionalAuthenticate
-│   │   ├── validate.middleware.ts       # Zod validation + objectIdSchema
-│   │   ├── rateLimit.middleware.ts      # Global, auth and write tiers
-│   │   ├── requestContext.middleware.ts # Request id + HTTP logging
-│   │   └── error.middleware.ts          # Central error translation
-│   │
-│   ├── modules/
-│   │   ├── auth/
-│   │   │   ├── auth.routes.ts           # Which middleware guards what
-│   │   │   ├── auth.controller.ts       # HTTP in, HTTP out
-│   │   │   ├── auth.service.ts          # Login, rotation, reuse detection
-│   │   │   └── auth.schema.ts           # Zod: register, login
-│   │   └── blog/
-│   │       ├── blog.routes.ts
-│   │       ├── blog.controller.ts
-│   │       ├── blog.service.ts          # Visibility, ownership, publish rules
-│   │       ├── blog.repository.ts       # The only file with blog queries in it
-│   │       └── blog.schema.ts           # Zod: create, update, list query
-│   │
-│   ├── routes/
-│   │   └── index.ts                     # /api/v1 aggregation + /health
-│   │
-│   ├── types/
-│   │   └── express.d.ts                 # req.user / req.id augmentation
-│   │
-│   └── utils/
-│       ├── AppError.ts                  # Typed operational errors → status + code
-│       ├── asyncHandler.ts              # Forwards async rejections to the error handler
-│       ├── password.ts                  # Argon2id hash / verify
-│       ├── tokens.ts                    # JWT sign/verify, refresh token generation
-│       ├── slug.ts                      # slugify, uniqueSlug, estimateReadMinutes
-│       ├── regex.ts                     # escapeRegex — sanitises $regex input
-│       └── response.ts                  # sendSuccess / sendNoContent / pagination meta
-│
-├── tests/
-│   ├── setup.ts                         # Test env vars, points at nirjara_test
-│   └── blog.test.ts                     # 13 integration tests over real HTTP
-│
-├── .env / .env.example                  # MONGODB_URI, JWT secrets, CORS, rate limits
-├── docker-compose.yml                   # Optional MongoDB container
-├── eslint.config.js                     # Flat config, type-aware rules
-├── tsconfig.json                        # Strict; tsconfig.build.json emits dist/
-└── vitest.config.ts                     # Sequential forks, 20s timeout
-```
-
-### Why this shape
-
-**Feature modules, not type folders.** Everything about blogs lives in
-`modules/blog`. Adding services, bookings or products means adding one folder,
-not editing five. Contrast the previous backend, where a single feature was
-smeared across `models/`, `routes/` and `controllers/`.
-
-**Four layers with one direction of dependency.**
-
-```
-routes  →  controller  →  service  →  repository  →  Mongoose
-```
-
-- **routes** — the security contract: which middleware guards what.
-- **controller** — HTTP only. Read validated input, call service, shape response.
-- **service** — business rules. Knows nothing about `req`/`res`, so it is testable.
-- **repository** — the only place Mongoose queries appear for a given model.
-
-A rule worth keeping: if a controller contains an `if` about business meaning,
-it belongs in the service.
+`config` is exported frozen and fully typed. **No other module reads
+`process.env`** — that rule is what makes the validation meaningful.
 
 ---
 
-## Data model
+## Project layout
 
-Three collections in the `nirjara` database. Fields are declared once, in
-`src/models/` — there is no separate schema file to keep in step.
+```
+src/
+├── app.ts                 Builds the Express app (no I/O, no listen)
+├── server.ts              Connects to Mongo, listens, handles shutdown
+├── config/
+│   ├── index.ts           Env schema -> frozen typed config
+│   └── database.ts        Mongoose connect/retry/ping/disconnect, global settings
+├── core/                  Framework-level building blocks
+│   ├── api-error.ts       ApiError + badRequest/notFound/... helpers
+│   ├── async-handler.ts   Wrapper forwarding rejections to the error handler
+│   ├── error-handler.ts   Central error middleware + 404 handler
+│   ├── health.routes.ts   /health and /health/ready
+│   ├── index.ts           Public barrel for feature modules
+│   ├── lifecycle.ts       "Am I draining?" flag
+│   ├── logger.ts          pino, redaction, request-id mixin
+│   ├── process-handlers.ts uncaughtException / unhandledRejection
+│   ├── request-context.ts AsyncLocalStorage request context
+│   ├── response.ts        The response envelope and its helpers
+│   └── validation-error.ts Zod issues -> the field-error wire shape
+├── middleware/            Cross-cutting Express middleware
+│   ├── index.ts           Public barrel
+│   ├── rate-limit.ts      The two configurable tiers
+│   ├── request-context.ts Assigns and propagates the request id
+│   ├── request-logger.ts  Access log with duration
+│   ├── sanitize.ts        Strips $-prefixed, dotted and pollution keys
+│   ├── security.ts        helmet, CORS, compression, body limits
+│   └── validate.ts        validate() -> req.validated
+├── routes/
+│   ├── index.ts           /api, split into the two namespaces
+│   ├── admin.routes.ts    /api/admin — generous rate limit, auth in B1
+│   └── public.routes.ts   /api/public — strict rate limit, no auth
+├── seeds/
+│   ├── cli.ts             `npm run seed` entry point
+│   ├── example.seed.ts    A working, idempotent example
+│   ├── index.ts           Seeder discovery (import = registration)
+│   ├── registry.ts        registerSeeder / getSeeders
+│   └── run-seeders.ts     Runs them, and the --fresh guard
+├── modules/               Feature modules live here (none yet)
+└── utils/
+    ├── date.ts            UTC storage, Kathmandu business days
+    ├── index.ts           Public barrel
+    └── money.ts           Integer paisa arithmetic
 
-### `users`
+tests/
+├── integration/           Through the real app, via supertest
+└── unit/                  Pure functions
+```
 
-| Field | Type | Notes |
-|---|---|---|
-| `_id` | ObjectId | Exposed to clients as `id` |
-| `email` | string | **Unique**, lowercased, trimmed |
-| `passwordHash` | string | Argon2id. `select: false` — never returned unless asked for |
-| `name` | string | |
-| `role` | `ADMIN` \| `EDITOR` | Defaults to `EDITOR` |
-| `isActive` | boolean | Defaults to `true`; `false` locks the account out immediately |
-| `createdAt` / `updatedAt` | Date | Automatic |
+### Feature module shape
 
-### `refresh_tokens`
+Each feature added from B0.3 onward gets its own folder under `src/modules/`,
+so everything about one part of the domain sits together rather than being
+scattered across four top-level folders:
 
-| Field | Type | Notes |
-|---|---|---|
-| `tokenHash` | string | **Unique**. SHA-256 of the token; the raw value is never stored |
-| `user` | ObjectId → `users` | Indexed |
-| `expiresAt` | Date | **TTL index** — MongoDB deletes expired rows itself |
-| `revokedAt` | Date \| null | Non-null marks a spent token; replaying one trips reuse detection |
-| `createdAt` | Date | Automatic |
+```
+src/modules/appointments/
+├── appointment.model.ts       Mongoose schema and model
+├── appointment.validation.ts  Zod schemas for request input
+├── appointment.service.ts     Business logic; no req/res in here
+├── appointment.controller.ts  Thin: parse, call service, send envelope
+└── appointment.routes.ts      Router assembly
+```
 
-### `blogs`
-
-| Field | Type | Notes |
-|---|---|---|
-| `_id` | ObjectId | Exposed as `id` |
-| `title` | string | |
-| `slug` | string | **Unique**, generated from the title, deduplicated with `-2`, `-3`, … |
-| `excerpt` / `content` | string | |
-| `coverImage` | string \| null | |
-| `category` | string | Filtered case-insensitively |
-| `tags` | string[] | Array membership filter |
-| `status` | `DRAFT` \| `PUBLISHED` \| `ARCHIVED` | Defaults to `DRAFT` |
-| `readMinutes` | number | Derived from content length on write |
-| `viewCount` | number | Incremented by slug reads, fire-and-forget |
-| `publishedAt` | Date \| null | Stamped on the first transition to `PUBLISHED` |
-| `author` | ObjectId → `users` | Exposed as `authorId`, plus an embedded `author` object |
-| `createdAt` / `updatedAt` | Date | Automatic |
-
-**Indexes:** `email` (unique) · `slug` (unique) · `tokenHash` (unique) ·
-`expiresAt` (TTL) · `user` · `author` · `category` · `tags` ·
-`status + publishedAt desc` — the last one matching the default list query.
-
-> **Note on ids.** Documents store `_id` and `author`; the API returns `id` and
-> `authorId`. The mapping lives in `blog.repository.ts`, which resolves authors
-> in one batched query rather than with `populate()`, so `authorId` survives even
-> if a referenced user disappears.
-
----
-
-## Security
-
-Each item below is enforced by the framework, not by remembering to do it.
-
-| Control | Implementation |
-|---|---|
-| **No open registration** | `POST /auth/users` requires an authenticated ADMIN. The first admin comes from the seed script. |
-| **Password hashing** | Argon2id at OWASP-recommended parameters (19 MiB, t=2, p=1). |
-| **Access tokens** | Short-lived (15 min) HS256 JWTs with issuer and audience claims, verified on every request. |
-| **Refresh tokens** | Opaque 256-bit random values — not JWTs — stored as SHA-256 hashes, delivered in an httpOnly `sameSite` cookie scoped to `/api/v1/auth`. |
-| **Refresh rotation + reuse detection** | Every refresh invalidates the old token. Replaying a spent token revokes the user's entire token family. |
-| **Live authorization** | `authenticate` re-reads the user, so deactivating an account takes effect immediately rather than at token expiry. |
-| **Input validation** | Zod schemas on body, query and params. `.strict()` rejects unknown keys, which closes mass assignment. |
-| **Ownership checks** | An EDITOR may only modify posts they authored; ADMIN may modify any. |
-| **Enumeration resistance** | Login hashes a dummy password when the account is missing, so timing does not reveal registration. Unpublished posts return 404, not 403. |
-| **Security headers** | Helmet with a restrictive CSP, `frameAncestors: none`, no-referrer, and HSTS in production. |
-| **CORS** | Explicit origin allowlist from env; wildcard is rejected outright in production. |
-| **Rate limiting** | Three tiers — global, strict on auth (successful requests not counted), and a write tier. |
-| **Body size limits** | 1 MB cap on JSON and urlencoded payloads. |
-| **Query injection** | Mongoose casts every value against a typed schema, so a `{'$ne': null}` body cannot become an operator. User input reaching a `$regex` is escaped first (`utils/regex.ts`). |
-| **Error hygiene** | Only `AppError` messages reach clients. Everything else is logged in full and answered with a generic 500 — no stack traces, no constraint names. |
-| **Log hygiene** | Pino redacts `authorization`, `cookie`, `set-cookie`, and any `password`/`token` field. |
-| **Fail-fast config** | A missing or weak secret stops the process at boot instead of at first request. |
-| **Proxy awareness** | `trust proxy` is set, so rate limiting sees real client IPs behind Render/Railway. |
+The controller/service split matters more than usual here: appointment and
+billing rules will eventually need to run from somewhere other than an HTTP
+request (a scheduled job, an import), and a service that never touches `req`
+can be called from anywhere.
 
 ---
 
-## API
+## API namespaces
 
-Base URL: `/api/v1`. Every response uses one envelope.
+`/api` is split into two root routers with separate middleware stacks.
+
+| Namespace     | Rate limit                       | Auth        | For                                     |
+| ------------- | -------------------------------- | ----------- | --------------------------------------- |
+| `/api/admin`  | generous (`RATE_LIMIT_MAX`)      | added in B1 | The staff dashboard                     |
+| `/api/public` | strict (`RATE_LIMIT_STRICT_MAX`) | none        | Booking and enquiry forms, public reads |
+
+The split exists so that **authentication is mounted once**, at the top of the
+admin stack, in B1. Every router added under it is then authenticated by
+construction — you cannot forget the guard on a new route, because the route
+cannot be reached without passing through it.
+
+Both namespaces are currently empty apart from a namespace-local 404 handler.
+
+`/health` and `/health/ready` deliberately sit **outside** `/api`: a load
+balancer probe has neither a credential nor a rate-limit budget, and putting
+them behind either would produce restart loops that have nothing to do with the
+application being unhealthy.
+
+---
+
+## Conventions
+
+### Imports
+
+Use the `@/` alias, and include the `.js` extension:
+
+```ts
+import { logger } from '@/core/logger.js';
+```
+
+The extension is required — this is real ESM, and Node resolves the specifier
+literally at runtime. It stays `.js` even though the file is `.ts`, because that
+is what the compiled output will be. `tsx` resolves the alias in development;
+`tsc-alias` rewrites it to a relative path during `npm run build`.
+
+### Request validation: read from `req.validated`
+
+**This is the single most important convention in the codebase. Every route
+from here on depends on it.**
+
+Declare Zod schemas for any subset of `body`, `params` and `query`, pass them to
+`validate()`, and read the parsed result from `req.validated` — **never** from
+`req.body`, `req.params` or `req.query`.
+
+```ts
+import { asyncHandler, sendSuccess } from '@/core/index.js';
+import { validate, type ValidatedRequest, type ValidationSchemas } from '@/middleware/index.js';
+
+const listSchemas = {
+  query: z.object({
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    search: z.string().trim().min(1).optional(),
+  }),
+} satisfies ValidationSchemas;
+
+router.get(
+  '/',
+  validate(listSchemas),
+  asyncHandler(async (req: ValidatedRequest<typeof listSchemas>, res) => {
+    const { page, limit, search } = req.validated.query; // number, number, string | undefined
+    sendSuccess(res, await branchService.list({ page, limit, search }));
+  }),
+);
+```
+
+`satisfies ValidationSchemas` (rather than `: ValidationSchemas`) is what keeps
+the concrete schema types, so `ValidatedRequest<typeof listSchemas>` can infer
+`page` as `number`. Annotating the handler's `req` is what turns that inference
+into real types at the call site.
+
+#### Why not just write the parsed values back onto `req.query`
+
+Because Express 5 does not allow it. `req.query` is a prototype getter with no
+setter:
+
+- Assigning to it throws `TypeError: Cannot set property query of
+#<IncomingMessage> which has only a getter`.
+- The getter recomputes on every access, so even deleting a key from the object
+  it returns is silently undone by the next read.
+
+This is also why **`express-mongo-sanitize` and `hpp` are not used and must not
+be added.** Both work by reassigning `req.query`, and both throw on the first
+request under Express 5. `Object.defineProperty(req, 'query', …)` does get past
+it, but replaces a documented accessor with a data property on one request
+object, and anything downstream expecting Express's own lazy re-parse silently
+stops getting it. Their jobs are done instead by
+[`src/middleware/sanitize.ts`](src/middleware/sanitize.ts) and by Zod.
+
+Rather than have `body` work one way and `query` another, all three sources land
+in the same place. `req.body` and `req.params` are deliberately left untouched:
+one source of truth beats two that agree most of the time.
+
+#### What `req.validated` gives you that the raw request does not
+
+- **Coerced types.** Everything in a query string is a string;
+  `z.coerce.number()` gives you an actual `number`.
+- **Defaults applied.** `page` is `1`, not `undefined`.
+- **Unknown keys dropped.** Zod object schemas strip undeclared keys, so a
+  `?role=admin` bolted on by a caller never reaches a query filter.
+- **Real types.** `req.validated.body.name` is `string`; `req.body.name` is
+  `any`.
+
+#### Validation failures
+
+Every source is checked before anything is thrown, so a form with a bad body
+field and a bad query field reports both in one round trip. The response is the
+standard envelope with `code: 'VALIDATION_ERROR'` and details shaped for a form
+library:
 
 ```json
-{ "success": true, "data": { }, "meta": { } }
-
-{ "success": false, "error": { "code": "VALIDATION_ERROR", "message": "…", "issues": [] } }
+{
+  "success": false,
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "Request validation failed",
+    "details": {
+      "issues": [
+        {
+          "source": "body",
+          "path": "email",
+          "message": "Invalid email address",
+          "code": "invalid_format"
+        },
+        {
+          "source": "query",
+          "path": "page",
+          "message": "Too small: expected number to be >=1",
+          "code": "too_small"
+        }
+      ],
+      "fieldErrors": {
+        "email": ["Invalid email address"],
+        "query.page": ["Too small: expected number to be >=1"]
+      }
+    }
+  },
+  "meta": { "requestId": "..." }
+}
 ```
 
-### Auth
+`fieldErrors` is keyed the way React Hook Form, Formik and VeeValidate want it,
+so a client can do
+`Object.entries(fieldErrors).forEach(([path, [msg]]) => setError(path, msg))`
+with no reshaping. Body paths are bare (`email`, `items.0.quantity`) because
+that is what a form binds to; query and params paths are prefixed with their
+source so they cannot collide with a body field of the same name.
 
-| Method | Endpoint | Access | Description |
-|---|---|---|---|
-| POST | `/auth/login` | Public *(throttled)* | Returns `accessToken` + sets refresh cookie |
-| POST | `/auth/refresh` | Refresh cookie | Rotates the pair |
-| POST | `/auth/logout` | Public | Revokes the presented refresh token |
-| POST | `/auth/logout-all` | Authenticated | Revokes every session for the user |
-| GET | `/auth/me` | Authenticated | Current user profile |
-| POST | `/auth/users` | **ADMIN** | Provision a new admin or editor |
+### Money: integer paisa, never floats
 
-### Blogs
+Every amount in this system — in the database, in the API, in memory — is an
+integer count of paisa. See [`src/utils/money.ts`](src/utils/money.ts).
 
-| Method | Endpoint | Access | Description |
-|---|---|---|---|
-| GET | `/blogs` | Public *(auth-aware)* | Paginated, filterable list |
-| GET | `/blogs/:id` | Public *(auth-aware)* | One post by ObjectId |
-| GET | `/blogs/slug/:slug` | Public *(auth-aware)* | One post by slug, increments views |
-| POST | `/blogs` | Authenticated | Create |
-| PATCH | `/blogs/:id` | Author or ADMIN | Partial update |
-| DELETE | `/blogs/:id` | Author or ADMIN | Delete |
+```ts
+import { money } from '@/utils/index.js';
 
-**Auth-aware reads** mean anonymous callers see `PUBLISHED` posts only, an
-EDITOR additionally sees their own drafts, and an ADMIN sees everything —
-through the same endpoint.
+const subtotal = money.sum(lines.map((line) => line.totalPaisa));
+const vat = money.percentage(subtotal, 13); // rounded once, explicitly
+const shares = money.allocate(discountPaisa, weights); // sums exactly to the total
+money.format(123450); // 'Rs. 1,234.50'
+```
 
-**List query parameters**
+**The rounding rule is half away from zero.** `12.345` rounds to `1235` paisa
+and `-12.345` to `-1235`. That is the rule a customer checking a receipt by hand
+applies, and it is symmetric, so refunding a charge cannot leave a stray paisa
+behind. `Math.round` is not used on its own — it rounds half toward positive
+infinity, so `Math.round(-0.5)` is `-0` and a refund would round differently
+from the charge it reverses.
 
-| Param | Type | Default | Notes |
-|---|---|---|---|
-| `page` | int ≥ 1 | 1 | |
-| `limit` | int 1–100 | 10 | Hard ceiling of 100 |
-| `status` | `DRAFT` \| `PUBLISHED` \| `ARCHIVED` | — | Only within what you may see |
-| `category` | string | — | Case-insensitive exact match |
-| `tag` | string | — | Array membership |
-| `search` | string | — | Case-insensitive across title, excerpt, content |
-| `sortBy` | `createdAt` \| `publishedAt` \| `title` \| `viewCount` | `publishedAt` | |
-| `sortOrder` | `asc` \| `desc` | `desc` | |
+`allocate(total, weights)` distributes an amount across line items using largest
+remainder, so the parts **always sum exactly to the total** — the fix for the
+Rs. 100 discount that splits three ways into 99.99. Ties go to the earlier
+index, so the result is deterministic and a stored allocation can be recomputed
+and compared.
 
-Unknown query parameters are rejected with 422 rather than ignored.
+`toPaisa` converts via the number's decimal string rather than multiplying by
+100, because `1.005 * 100` is `100.49999999999999`. It cannot rescue a number
+that arithmetic has already damaged: do the arithmetic in paisa and convert
+once, at the edge.
 
-### Example
+### Dates: stored in UTC, reported in Kathmandu
+
+Two rules, and the gap between them is why
+[`src/utils/date.ts`](src/utils/date.ts) exists:
+
+1. **Everything is stored and compared in UTC.**
+2. **A business day is a Kathmandu day.** Nepal is UTC+05:45, so it runs from
+   `18:15Z` the previous day to `18:14:59.999Z`.
+
+```ts
+import { today, parseDateRange, formatInBusinessTime } from '@/utils/index.js';
+
+const { start, end } = today();
+// { start: 2026-09-05T18:15:00.000Z, end: 2026-09-06T18:14:59.999Z }
+
+await Invoice.find({ createdAt: { $gte: start, $lte: end } });
+```
+
+A daily sales report filtered on UTC midnight would put every sale between 00:00
+and 05:45 Kathmandu — the previous evening's closing customers — on the wrong
+day, and the day-close cash count would never match. `today()`,
+`startOfBusinessDay()` and `endOfBusinessDay()` are the only correct way to
+bracket a day.
+
+Ranges are **inclusive at both ends** (`$gte` / `$lte`). BSON dates are
+millisecond-precision, so an end at `.999` really is the last representable
+instant of the day.
+
+`parseDateRange({ from, to })` validates report filters: it accepts
+`yyyy-MM-dd` (anchored to the Kathmandu day — `from` to its start, `to` to its
+**end**, so a range does not silently drop its last day) or a full ISO
+timestamp, rejects inverted ranges, and caps the span at a year by default.
+
+The tests run with `TZ=UTC` on purpose: this was written on a machine in
+Asia/Kathmandu, where a naive implementation passes every day-boundary test and
+then fails on a UTC server.
+
+### Errors
+
+Throw `ApiError` for anything expected; let everything else bubble up.
+
+```ts
+import { ApiError, asyncHandler, sendSuccess } from '@/core/index.js';
+
+router.get(
+  '/:id',
+  asyncHandler(async (req, res) => {
+    const branch = await branchService.findById(req.params.id);
+    if (!branch) throw ApiError.notFound('Branch not found');
+    sendSuccess(res, branch);
+  }),
+);
+```
+
+The central error middleware already translates Zod validation failures,
+Mongoose `CastError` and `ValidationError`, MongoDB duplicate-key (11000)
+errors, body-parser failures and rate-limit rejections into the envelope below.
+You do not need to catch those yourself.
+
+### Response envelope
+
+Every response uses one shape, so clients only ever need one parser.
+
+Success:
+
+```json
+{
+  "success": true,
+  "data": { "...": "..." },
+  "meta": { "requestId": "..." },
+  "message": "optional"
+}
+```
+
+Paginated (`data` stays a bare array; the counts live in `meta`):
+
+```json
+{
+  "success": true,
+  "data": [],
+  "meta": {
+    "requestId": "...",
+    "pagination": {
+      "page": 1,
+      "limit": 20,
+      "total": 57,
+      "totalPages": 3,
+      "hasNextPage": true,
+      "hasPreviousPage": false
+    }
+  }
+}
+```
+
+Error:
+
+```json
+{
+  "success": false,
+  "error": { "code": "NOT_FOUND", "message": "Resource not found", "details": null },
+  "meta": { "requestId": "..." }
+}
+```
+
+Branch on `error.code`, never on `error.message` — messages are for humans and
+their wording will change. In development only, `error.stack` is added.
+
+### Logging
+
+```ts
+import { createLogger } from '@/core/index.js';
+
+const log = createLogger('appointments');
+log.info({ branchId }, 'Appointment booked');
+```
+
+The current request id is attached automatically via `AsyncLocalStorage`, so it
+never has to be passed as an argument. Authorization headers, passwords, tokens
+and similar fields are redacted before anything is written.
+
+---
+
+## Security middleware
+
+Registered in [`src/app.ts`](src/app.ts) in this order, and the order is
+load-bearing: the request id first so every later log line and error carries it,
+security headers before anything can respond, CORS before the body parsers
+(a preflight has no body), compression before the routes it wraps, and
+sanitising after parsing, since it has nothing to walk until a body exists.
+
+| Layer        | What it does                                                          |
+| ------------ | --------------------------------------------------------------------- |
+| helmet       | Security headers. HSTS only in production; CORP set to `cross-origin` |
+| cors         | Driven by `CORS_ORIGINS`, credentials on (off when `*`)               |
+| compression  | gzip above 1 KB                                                       |
+| body parsers | JSON and urlencoded, capped at 1 MB and 100 fields                    |
+| sanitize     | Strips `$`-prefixed, dotted and prototype-pollution keys              |
+| rate limit   | Per namespace; rejections go through `ApiError`                       |
+
+A 429 is **not** express-rate-limit's default plain-text body — it is turned
+into an `ApiError` and handed to `next()`, so it comes out in the standard
+envelope with a request id and a `retryAfterSeconds` detail, like every other
+error.
+
+### NoSQL injection
+
+Three layers, none of which relies on anyone remembering to do anything:
+
+1. **At the edge**, [`src/middleware/sanitize.ts`](src/middleware/sanitize.ts)
+   strips keys beginning with `$`, containing `.`, or named `__proto__` /
+   `constructor` / `prototype` from `req.body` (and `req.params`), recursively.
+2. **At the route**, Zod object schemas return a newly built object holding only
+   declared keys, so an undeclared `email[$ne]` is dropped by construction.
+3. **At the driver**, `mongoose.set('sanitizeFilter', true)` wraps any operator
+   object that still reaches a query filter in `$eq`.
+
+`req.query` is deliberately **not** sanitised, and does not need to be: Express
+5's default query parser is `simple` (Node's `querystring`), which builds no
+nested objects at all — `?email[$ne]=` arrives as the flat string key
+`"email[$ne]"`, never as `{ email: { $ne: '' } }`. Verified against express
+5.2.1, not assumed; there is a test for it.
+
+> **`sanitizeFilter` has a real cost, and the repository layer in B0.3 must know
+> about it.** Legitimate operators get wrapped too:
+> `Model.find({ visits: { $gt: 5 } })` becomes `{ visits: { $eq: { $gt: 5 } } }`
+> and silently matches nothing. Operators we author must be marked:
+>
+> ```ts
+> Model.find({ visits: mongoose.trusted({ $gt: 5 }) });
+> ```
+>
+> This is the right way round: forgetting `trusted()` gives an empty result set
+> in development, whereas the opposite default gives a data breach in production.
+
+---
+
+## Seeding
 
 ```bash
-# Log in
-curl -X POST http://localhost:5000/api/v1/auth/login \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"admin@nirjarabeauty.com","password":"ChangeThisPassword1"}'
-
-# Create a post
-curl -X POST http://localhost:5000/api/v1/blogs \
-  -H "Authorization: Bearer $ACCESS_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{
-        "title": "Monsoon Hair Care",
-        "excerpt": "How Kathmandu humidity changes your routine.",
-        "content": "Humidity does not damage hair on its own …",
-        "category": "Hair Care",
-        "tags": ["hair", "monsoon"],
-        "status": "PUBLISHED"
-      }'
-
-# Public list
-curl 'http://localhost:5000/api/v1/blogs?page=1&limit=5&search=hair'
+npm run seed                       # run everything; idempotent, safe to repeat
+npm run seed -- --list             # show what is registered, run nothing
+npm run seed -- --only=app-settings
+npm run seed -- --fresh            # DROP the database, then seed
 ```
+
+The `--` before the flags is npm's, not ours: without it npm eats them.
+
+Seeders register themselves. A feature module adds one file and one import line
+in [`src/seeds/index.ts`](src/seeds/index.ts); nothing central has to be edited
+by every module.
+
+```ts
+import { registerSeeder } from '@/seeds/registry.js';
+
+registerSeeder({
+  name: 'service-catalogue',
+  description: 'Default services and prices',
+  order: 10, // lower runs first; branches before staff before appointments
+  async run({ connection, log }) {
+    const result = await ServiceModel.updateOne(
+      { code: 'HAIRCUT' }, // natural key — this is what makes it idempotent
+      { $set: { name: 'Haircut', pricePaisa: 50_000 }, $setOnInsert: { createdAt: new Date() } },
+      { upsert: true },
+    );
+    return result.upsertedCount > 0 ? { created: 1 } : { skipped: 1 };
+  },
+});
+```
+
+**Seeders must be idempotent.** Upsert on a natural key; never bare
+`insertOne`. The created/updated/skipped counts are how you tell: a second
+`npm run seed` against an unchanged database should report all zeros. Use `$set`
+for values the seeder owns and should keep correcting, and `$setOnInsert` for
+anything an administrator might have since edited in the UI — putting an edited
+field under `$set` silently reverts their change on the next deploy.
+
+`--fresh` **drops the entire database** and refuses to run when
+`NODE_ENV=production`. It logs the database name at warn level immediately
+before the irreversible step, so if it is ever pointed at the wrong target the
+log says which one.
 
 ---
 
 ## Testing
 
 ```bash
-npm test
+npm test             # single run
+npm run test:watch   # watch mode
 ```
 
-The suite points at a separate `nirjara_test` database (see `tests/setup.ts`),
-which MongoDB creates on demand — nothing to provision.
+- `tests/unit/` — pure functions. Money and date arithmetic, including rounding
+  edges, `allocate` summing exactly to its total, and the Kathmandu day
+  boundary.
+- `tests/integration/` — the real Express app through supertest, with no
+  database. `createApp()` performs no I/O, so these run anywhere, CI included.
 
-The suite runs against a real database and a real Express app via supertest —
-validation, authorization and slug collisions live in the seams between layers,
-which is exactly what mocks would hide. Test users are namespaced to
-`@nirjara.test` and removed afterwards.
+The integration tests also assert the Express 5 behaviours this milestone is
+built on — that `req.query` throws on assignment, that deleting from it is
+undone by the next read, and that the default query parser builds no nested
+objects. If a future Express upgrade changes any of those, it fails here rather
+than in production.
 
----
-
-## Deployment
-
-```bash
-npm ci
-npm run build
-npm run db:indexes     # build indexes once, before traffic arrives
-npm start
-```
-
-Required in the production environment:
-
-- `NODE_ENV=production`
-- `MONGODB_URI` — an Atlas `mongodb+srv://` URI, or your own deployment with TLS
-- `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` — distinct, 32+ chars, from a secret manager
-- `CORS_ORIGINS` — the real frontend origins, never `*`
-
-`NODE_ENV=production` also switches cookies to `secure` + `sameSite=strict`,
-enables HSTS, drops stack traces from responses, and switches logs to JSON.
+Tests run with `NODE_ENV=test`, `LOG_LEVEL=silent` and **`TZ=UTC`**, set in
+[`vitest.config.ts`](vitest.config.ts) rather than a setup file because
+`src/config/index.ts` validates the environment at import time.
 
 ---
 
-## Migration record — Prisma/PostgreSQL → Mongoose/MongoDB
+## Health endpoints
 
-The backend originally ran on Prisma against PostgreSQL. It was moved to
-MongoDB in full; no Postgres remains.
+| Endpoint        | Purpose   | Checks                              | Use for                  |
+| --------------- | --------- | ----------------------------------- | ------------------------ |
+| `/health`       | Liveness  | Nothing external                    | "Should I restart it?"   |
+| `/health/ready` | Readiness | Pings MongoDB; fails while draining | "Should I send traffic?" |
 
-**Why Mongoose rather than Prisma's MongoDB connector.** Prisma's MongoDB
-support requires the server to run as a replica set. The local install here is
-a standalone `mongod` on `127.0.0.1:27017`, so Prisma would have meant
-reconfiguring the MongoDB service before a single query ran. Mongoose works
-against a standalone deployment as-is, and is the more idiomatic ODM for Node.
-
-### What changed
-
-| Area | Before | After |
-|---|---|---|
-| Data layer | `@prisma/client`, generated types | `mongoose` schemas in `src/models/` |
-| Schema source | `prisma/schema.prisma` + SQL migrations | Mongoose schemas; indexes synced from code |
-| Enums | Generated by Prisma | `src/constants/enums.ts` (const object + type) |
-| Ids | UUID v4 | ObjectId (24 hex chars) |
-| Connection | `PrismaClient` singleton | `src/config/database.ts` |
-| Filtering | `Prisma.BlogWhereInput` | Mongo query documents, `$and` / `$or` / `$regex` |
-| Case-insensitive search | `mode: 'insensitive'` | Escaped `$regex` with the `i` option |
-| Duplicate handling | Error code `P2002` | MongoDB error code `11000` |
-| Missing record | `P2025` | `null` result, or a `CastError` |
-| Health check | `SELECT 1` | `db.admin().ping()` |
-| Seed | `prisma/seed.ts` | `src/db/seed.ts` |
-| Schema changes | `prisma migrate` | No migration step; `npm run db:indexes` on deploy |
-
-### Removed
-
-`@prisma/client`, `prisma`, the whole `prisma/` directory (schema, SQL
-migrations, seed), the `DATABASE_URL` variable, the Postgres service in
-`docker-compose.yml`, and the `db:migrate` / `db:deploy` / `db:studio` /
-`db:reset` scripts.
-
-### Added
-
-`src/config/database.ts` · `src/models/` · `src/constants/enums.ts` ·
-`src/db/` (seed, indexes, syncIndexes) · `src/utils/regex.ts` ·
-`AppError.serviceUnavailable()` · `objectIdSchema`.
-
-### Two consequences worth knowing
-
-**Ids are a breaking API change.** Post and user ids went from UUIDs to
-24-character ObjectIds. Any client validating id format needs updating —
-`/blogs/:id` answers 422 for anything that is not an ObjectId.
-
-**Index building is explicit, not automatic.** Mongoose compiles models at
-import time, before `connect()` runs, and with `bufferCommands` disabled those
-queued index builds are dropped silently — which cost the `refresh_tokens`
-collection its unique and TTL indexes on the first run. Indexes are now built
-deliberately: `syncAllIndexes()` on every non-production boot, and
-`npm run db:indexes` before a production deploy.
-
-### Verified
-
-Typecheck, ESLint, production build and the 13-test suite all pass. Against a
-running server: health, login, `/auth/me`, refresh rotation, refresh reuse
-detection, blog create, slug deduplication, draft visibility per role, tag and
-search filters, ObjectId validation, and that a `.*` search term is matched
-literally rather than executed as a pattern. Index creation was confirmed by
-dropping the database and cold-booting.
+They are separate on purpose. If liveness checked the database, a Mongo outage
+would make an orchestrator restart every healthy API instance and turn a
+recoverable dependency failure into a full outage.
 
 ---
 
-## Adding a feature module
+## Shutdown
 
-1. Add a Mongoose schema in `src/models/`, export it from `src/models/index.ts`.
-2. Create `src/modules/<name>/` with `.schema.ts`, `.repository.ts`,
-   `.service.ts`, `.controller.ts`, `.routes.ts`.
-3. Mount it in `src/routes/index.ts`.
-4. Add tests in `tests/`.
+On `SIGTERM` or `SIGINT` the server marks itself unready (so `/health/ready`
+returns 503 and load balancers stop sending traffic), stops accepting new
+connections, lets in-flight requests finish, closes MongoDB, and exits 0.
+If that takes longer than 10 seconds it logs and exits 1 rather than hanging.
 
-The blog module is the reference implementation — copy its shape.
+---
+
+## Not in this milestone
+
+Authentication and authorization, tenant scoping by branch, the repository
+layer, Mongoose plugins and domain models. These are B0.3, B1 and later.
